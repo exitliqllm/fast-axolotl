@@ -36,7 +36,7 @@ Each yielded `batch` is a `Dict[str, List[Any]]` keyed by column name.
 | Parameter | Type | Default | Purpose |
 |---|---|---|---|
 | `file_path` | `str` | required | path to file or directory |
-| `dataset_type` | `str` | required | one of `parquet`, `arrow`, `feather`, `csv`, `json`, `jsonl`, `text` |
+| `dataset_type` | `str` | required | one of `parquet`, `arrow`, `feather`, `csv`, `tsv`, `json`, `jsonl`, `text` |
 | `batch_size` | `int` | `1000` | rows per yielded batch |
 | `num_threads` | `int` | `4` | worker threads for I/O / decode |
 
@@ -77,6 +77,21 @@ list_supported_formats()
 | HuggingFace dataset | directory with `dataset_info.json` | auto-detected |
 
 All file formats may be transparently `.zst`- or `.gz`-compressed.
+
+## CSV and TSV column types
+
+The reader infers each column independently for every batch, including the
+last partial batch. Empty fields always yield `None` and are ignored when
+choosing the type. For the remaining fields, the first matching rule wins:
+
+- All signed 64-bit integers: `int`.
+- All numeric: `float` (for example, `1` and `1.5` become `[1.0, 1.5]`).
+- All `true` or `false`, ignoring case: `bool`.
+- Otherwise: `str`, preserving the original field text, including leading zeros.
+
+Changing `batch_size` can change the result. For example, `007` and `abc`
+in one batch stay strings, but `007` in a batch by itself becomes the integer
+`7`. Check for differing schemas before concatenating batches in Arrow.
 
 ## HuggingFace-Compatible Wrapper
 

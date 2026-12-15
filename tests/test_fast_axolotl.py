@@ -567,8 +567,46 @@ class TestDelimitedAndTextReaders:
 
         assert columns == {
             "instruction": ["say hi, please", "add 1", "note"],
-            "output": ["hi", 2, None],
+            "output": ["hi", "2", None],
         }
+
+    @pytest.mark.parametrize("extension,delimiter", [("csv", ","), ("tsv", "\t")])
+    def test_column_types_per_batch(self, tmp_path, extension, delimiter):
+        import pyarrow as pa
+
+        from fast_axolotl import streaming_dataset_reader
+
+        path = tmp_path / f"data.{extension}"
+        path.write_text(
+            "id,score,count,flag,mixed,empty\n"
+            "007,1,,TRUE,False,\n"
+            "42,1.5,2,,1,\n"
+            "abc,,3,false,,\n"
+            "8,2,4,true,5,\n".replace(",", delimiter)
+        )
+        first, last = streaming_dataset_reader(str(path), "auto", batch_size=3)
+
+        assert first["id"] == ["007", "42", "abc"]
+        assert first["score"] == [1.0, 1.5, None]
+        assert type(first["score"][0]) is float
+        assert first["count"] == [None, 2, 3]
+        assert type(first["count"][1]) is int
+        assert first["flag"][1] is None
+        assert first["flag"][0] is True and first["flag"][2] is False
+        assert first["mixed"] == ["False", "1", None]
+        assert first["empty"] == [None, None, None]
+        assert pa.Table.from_pydict(first).to_pydict() == first
+
+        # The final partial batch infers its own types.
+        assert last["id"] == [8]
+        assert last["score"] == [2]
+        assert type(last["score"][0]) is int
+
+    def test_repeated_headers_share_one_type(self, tmp_path):
+        path = tmp_path / "data.csv"
+        path.write_text("id,id\n007,42\nabc,5\n")
+
+        assert self._rows(path, "auto") == {"id": ["007", "42", "abc", "5"]}
 
     def test_csv_still_split_on_commas(self, tmp_path):
         path = tmp_path / "data.csv"

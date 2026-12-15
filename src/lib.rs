@@ -6,6 +6,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::IntoPyObjectExt;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -588,6 +589,55 @@ async fn read_feather_streaming(
 // CSV/TSV Reader (with compression support)
 // =============================================================================
 
+fn csv_column_to_python<T>(values: impl IntoIterator<Item = Option<T>>) -> PyResult<Vec<PyObject>>
+where
+    for<'py> T: IntoPyObject<'py>,
+{
+    Python::with_gil(|py| {
+        values
+            .into_iter()
+            .map(|value| value.into_py_any(py))
+            .collect()
+    })
+}
+
+fn csv_batch_to_hashmap(
+    columns: &HashMap<&str, Vec<usize>>,
+    records: &[csv::StringRecord],
+) -> Result<HashMap<String, Vec<PyObject>>, FastAxolotlError> {
+    let mut batch = HashMap::with_capacity(columns.len());
+    for (&header, indices) in columns {
+        // Retry from the original fields so a late text value preserves e.g. "007".
+        let fields = || {
+            records.iter().flat_map(|row| {
+                indices
+                    .iter()
+                    .map(move |&index| row.get(index).filter(|s| !s.is_empty()))
+            })
+        };
+        let integers = fields().map(|s| s.map(str::parse::<i64>).transpose());
+        let floats = fields().map(|s| s.map(str::parse::<f64>).transpose());
+        let column = if let Ok(values) = integers.collect::<Result<Vec<_>, _>>() {
+            csv_column_to_python(values)
+        } else if let Ok(values) = floats.collect::<Result<Vec<_>, _>>() {
+            csv_column_to_python(values)
+        } else if fields()
+            .flatten()
+            .all(|s| s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false"))
+        {
+            let values = fields().map(|s| s.map(|v| v.eq_ignore_ascii_case("true")));
+            csv_column_to_python(values)
+        } else {
+            csv_column_to_python(fields())
+        }
+        .map_err(|err| FastAxolotlError::Runtime {
+            message: format!("Failed to convert CSV column '{header}': {err}"),
+        })?;
+        batch.insert(header.to_string(), column);
+    }
+    Ok(batch)
+}
+
 async fn read_csv_streaming(
     file_path: &str,
     compression: Option<&str>,
@@ -601,96 +651,28 @@ async fn read_csv_streaming(
         .from_reader(reader);
 
     let mut batches = Vec::new();
-    let mut current_batch = HashMap::new();
-    let mut record_count = 0;
-
+    let mut records = Vec::new();
     let headers = csv_reader.headers()?.clone();
-
-    for header in headers.iter() {
-        current_batch.insert(header.to_string(), Vec::new());
+    // Repeated headers already share one output list, in row order.
+    let mut columns: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, header) in headers.iter().enumerate() {
+        columns.entry(header).or_default().push(index);
     }
 
     for result in csv_reader.records() {
-        let record = result?;
-        record_count += 1;
-
-        for (i, field) in record.iter().enumerate() {
-            if i < headers.len() {
-                let header = &headers[i];
-                if let Some(column) = current_batch.get_mut(header) {
-                    let py_object = Python::with_gil(|py| {
-                        if field.is_empty() {
-                            py.None().into_any().into_pyobject(py).unwrap().unbind()
-                        } else if let Ok(int_val) = field.parse::<i64>() {
-                            // into_pyobject should not fail for i64
-                            int_val
-                                .into_pyobject(py)
-                                .map(|o| o.into_any().unbind())
-                                .unwrap_or_else(|_| {
-                                    eprintln!(
-                                        "warning: Failed to convert int field '{}' to Python",
-                                        field
-                                    );
-                                    py.None().into_any().into_pyobject(py).unwrap().unbind()
-                                })
-                        } else if let Ok(float_val) = field.parse::<f64>() {
-                            float_val
-                                .into_pyobject(py)
-                                .map(|o| o.into_any().unbind())
-                                .unwrap_or_else(|_| {
-                                    eprintln!(
-                                        "warning: Failed to convert float field '{}' to Python",
-                                        field
-                                    );
-                                    py.None().into_any().into_pyobject(py).unwrap().unbind()
-                                })
-                        } else if field.eq_ignore_ascii_case("true")
-                            || field.eq_ignore_ascii_case("false")
-                        {
-                            let b = field.eq_ignore_ascii_case("true");
-                            b.into_pyobject(py)
-                                .map(|o| o.to_owned().into_any().unbind())
-                                .unwrap_or_else(|_| {
-                                    eprintln!(
-                                        "warning: Failed to convert bool field '{}' to Python",
-                                        field
-                                    );
-                                    py.None().into_any().into_pyobject(py).unwrap().unbind()
-                                })
-                        } else {
-                            field
-                                .into_pyobject(py)
-                                .map(|o| o.into_any().unbind())
-                                .unwrap_or_else(|_| {
-                                    eprintln!("warning: Failed to convert string field to Python");
-                                    py.None().into_any().into_pyobject(py).unwrap().unbind()
-                                })
-                        }
-                    });
-                    column.push(py_object);
-                }
-            }
+        records.push(result?);
+        if records.len() >= batch_size {
+            batches.push(csv_batch_to_hashmap(&columns, &records)?);
+            records.clear();
         }
 
-        if record_count >= batch_size {
-            batches.push(current_batch);
-            current_batch = HashMap::new();
-
-            let header_names: Vec<String> = headers.iter().map(|s| s.to_string()).collect();
-            for header in header_names {
-                current_batch.insert(header, Vec::new());
-            }
-
-            record_count = 0;
-        }
-
-        if record_count % 1000 == 0 {
+        if records.len() % 1000 == 0 {
             tokio::task::yield_now().await;
         }
     }
 
-    if record_count > 0 {
-        batches.push(current_batch);
+    if !records.is_empty() {
+        batches.push(csv_batch_to_hashmap(&columns, &records)?);
     }
 
     Ok(batches)

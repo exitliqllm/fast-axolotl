@@ -97,6 +97,12 @@ print(format, compression)  # ('jsonl', 'zstd')
 
 All formats support `.zst` (ZSTD) and `.gz` (Gzip) compression.
 
+CSV and TSV infer one type per column **within each batch**. Empty fields
+become `None` and do not affect inference. Integers stay `int`, integers mixed
+with decimals become `float`, and `true`/`false` (any case) become `bool`.
+Other mixtures keep the original strings: `007`, `42`, `abc` in one batch
+produce `["007", "42", "abc"]`. A numeric-only batch would turn `007` into `7`.
+
 ### Token Packing
 
 Pack variable-length sequences into fixed-length chunks for efficient training:
